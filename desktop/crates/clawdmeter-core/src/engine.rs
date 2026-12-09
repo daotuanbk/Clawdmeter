@@ -19,6 +19,7 @@ use crate::probe::{self, Plan as ProbePlan, Source};
 use crate::rate::{Mood, RateTracker};
 use crate::selector::PlanSelector;
 use crate::usage::{AccountState, Provider, UsageError, UsageReading, STALE_AFTER_MISSES};
+use crate::weather::{date_text, Weather};
 
 /// `a` changes are sent at most this often (s).
 pub const ACTIVITY_MIN_INTERVAL: i64 = 5;
@@ -237,6 +238,8 @@ pub struct Engine {
     sent_tf: Option<u8>,
     /// Whether that write carried the title clock (`t`), not just `lt`.
     sent_clock_on: Option<bool>,
+    /// Current weather for the info line; rides on the next write.
+    weather: Option<Weather>,
     last_event_ts: Option<i64>,
     /// When a Claude account's usage last rose on a real poll
     /// ([`EngineStatus::claude_work_at`]).
@@ -309,6 +312,7 @@ impl Engine {
             appearance: Appearance::default(),
             sent_tf: None,
             sent_clock_on: None,
+            weather: None,
             last_event_ts: None,
             claude_rise_at: None,
             usage_marks: BTreeMap::new(),
@@ -334,6 +338,12 @@ impl Engine {
     /// Solarized), a change goes out as a new `th` on the next write check.
     pub fn set_appearance(&mut self, appearance: Appearance) {
         self.appearance = appearance;
+    }
+
+    /// The weather the info line shows; `None` drops it. It goes out with the
+    /// next write rather than forcing one.
+    pub fn set_weather(&mut self, weather: Option<Weather>) {
+        self.weather = weather;
     }
 
     /// The palette the device gets as `th`, a following theme resolved.
@@ -998,6 +1008,12 @@ impl Engine {
             if !reset_times {
                 (p.so, p.wo) = (None, None);
             }
+            p.dt = Some(date_text(utc(now), host.utc_offset_secs));
+            if let Some(w) = &self.weather {
+                p.loc = Some(w.place.clone()).filter(|s| !s.is_empty());
+                p.wt = Some(w.temp_c);
+                p.wc = Some(w.cond.to_owned()).filter(|s| !s.is_empty());
+            }
             if kind != WriteKind::Poll {
                 p.rp = Some(1);
             }
@@ -1228,7 +1244,7 @@ mod tests {
         assert_eq!(w.kind, WriteKind::Poll);
         assert_eq!(
             w.payload.to_json(),
-            r#"{"s":15,"sr":60,"w":10,"wr":1440,"st":"allowed","acct":"pro","ok":true,"lv":3,"aa":120,"pm":0,"rt":0,"ss":10,"pk":1,"ds":0,"k1":1,"k2":2,"k3":6,"th":"0000001f1f1efaf9f5b0aea5d97757788c5dd97757c0392b2a2a28d97757141413","fc":"9775c7"}"#
+            r#"{"s":15,"sr":60,"w":10,"wr":1440,"st":"allowed","acct":"pro","dt":"Thu 9 Oct","ok":true,"lv":3,"aa":120,"pm":0,"rt":0,"ss":10,"pk":1,"ds":0,"k1":1,"k2":2,"k3":6,"th":"0000001f1f1efaf9f5b0aea5d97757788c5dd97757c0392b2a2a28d97757141413","fc":"9775c7"}"#
         );
         assert!(write(&mut e, T0 + 1).is_none());
     }
@@ -1250,7 +1266,7 @@ mod tests {
         let w = write(&mut e, T0).unwrap();
         assert_eq!(
             w.payload.to_json(),
-            r#"{"s":0,"sr":-1,"w":48,"wr":1440,"st":"allowed","acct":"week","ok":true,"lv":3,"aa":120,"pm":0,"rt":0,"ss":10,"pk":1,"ds":0,"k1":1,"k2":2,"k3":6,"th":"0000001f1f1efaf9f5b0aea5d97757788c5dd97757c0392b2a2a28d97757141413","fc":"9775c7"}"#
+            r#"{"s":0,"sr":-1,"w":48,"wr":1440,"st":"allowed","acct":"week","dt":"Thu 9 Oct","ok":true,"lv":3,"aa":120,"pm":0,"rt":0,"ss":10,"pk":1,"ds":0,"k1":1,"k2":2,"k3":6,"th":"0000001f1f1efaf9f5b0aea5d97757788c5dd97757c0392b2a2a28d97757141413","fc":"9775c7"}"#
         );
         // An account with the limit still wakes at its session reset.
         e.on_poll_results(T0 + 200, vec![(dir.clone(), Ok(reading(5)))]);
@@ -1269,7 +1285,7 @@ mod tests {
         assert_eq!(hb.kind, WriteKind::Heartbeat);
         assert_eq!(
             hb.payload.to_json(),
-            r#"{"s":15,"sr":55,"w":10,"wr":1435,"st":"allowed","acct":"pro","c":1,"ok":true,"rp":1,"lv":3,"aa":120,"pm":0,"rt":0,"ss":10,"pk":1,"ds":0,"k1":1,"k2":2,"k3":6,"th":"0000001f1f1efaf9f5b0aea5d97757788c5dd97757c0392b2a2a28d97757141413","fc":"9775c7"}"#
+            r#"{"s":15,"sr":55,"w":10,"wr":1435,"st":"allowed","acct":"pro","dt":"Thu 9 Oct","c":1,"ok":true,"rp":1,"lv":3,"aa":120,"pm":0,"rt":0,"ss":10,"pk":1,"ds":0,"k1":1,"k2":2,"k3":6,"th":"0000001f1f1efaf9f5b0aea5d97757788c5dd97757c0392b2a2a28d97757141413","fc":"9775c7"}"#
         );
         // Three misses: stale, heartbeats stop so the device's freshness lapses.
         for i in 1..=3 {
@@ -2042,6 +2058,24 @@ mod tests {
         e.on_poll_results(T0, vec![(PathBuf::from("/h/.claude"), Ok(reading(15)))]);
         let w = e.next_write(T0, HostClock { utc_offset_secs: -3600, prefers_12h: false }).unwrap();
         assert_eq!((w.payload.t, w.payload.tf), (Some(T0 - 3600), Some(12)));
+    }
+
+    #[test]
+    fn date_always_and_weather_when_known() {
+        let mut e = Engine::new(settings(""));
+        e.on_poll_results(T0, vec![(PathBuf::from("/h/.claude"), Ok(reading(15)))]);
+        let host = HostClock { utc_offset_secs: 0, prefers_12h: false };
+        let p = e.next_write(T0, host).unwrap().payload;
+        assert_eq!(p.dt.as_deref(), Some("Thu 9 Oct"));
+        assert_eq!((p.loc, p.wt, p.wc), (None, None, None), "no weather yet");
+
+        e.set_weather(Some(Weather { place: "Hanoi".into(), temp_c: 24, cond: "Cloudy" }));
+        let p = e.next_write(T0 + 1, host).unwrap().payload;
+        assert_eq!((p.loc.as_deref(), p.wt, p.wc.as_deref()), (Some("Hanoi"), Some(24), Some("Cloudy")));
+
+        e.set_weather(Some(Weather { place: String::new(), temp_c: 3, cond: "" }));
+        let p = e.next_write(T0 + 2, host).unwrap().payload;
+        assert_eq!((p.loc, p.wt, p.wc), (None, Some(3), None), "empty words are left out");
     }
 
     #[test]

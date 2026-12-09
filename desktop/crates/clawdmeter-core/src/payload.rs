@@ -4,7 +4,8 @@
 //! the old daemons wrote them, plus the Fable weekly % `wf`, the Codex keys
 //! `pv`, `rc`, `rx`, the additive fast-clock fields `a`, `e`, `es`, `n`, `rp`
 //! and the device settings `lv`, `aa`, `pm`, `ss`, `pk`, `ds`, `qs`, `qe`, `k1`–`k3`,
-//! `th`, `ro` and `fc` (old firmware ignores unknown keys).
+//! `th`, `ro` and `fc`, and the info line `dt`, `loc`, `wt`, `wc` (old
+//! firmware ignores unknown keys).
 
 use chrono::{DateTime, Datelike, Months, TimeZone, Utc};
 use serde::Serialize;
@@ -92,6 +93,18 @@ pub struct Payload {
     /// The same before the weekly reset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wo: Option<i32>,
+    /// Local date for the device's info line, e.g. "Wed 9 Dec".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dt: Option<String>,
+    /// Place name (ASCII) for the info line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loc: Option<String>,
+    /// Temperature in whole °C.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wt: Option<i32>,
+    /// Weather word, e.g. "Cloudy".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wc: Option<String>,
     /// 1 = the session-reset chime may sound.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub c: Option<u8>,
@@ -190,8 +203,8 @@ pub struct Payload {
 /// Every key [`Payload`] can emit, in serialization order.
 pub const PAYLOAD_KEYS: &[&str] = &[
     "s", "sr", "w", "wr", "wf", "st", "acct", "pv", "an", "al", "rc", "rx", "tp", "pd", "rd", "t", "tf", "lt", "so",
-    "wo", "c", "ok", "b", "m", "x", "a", "e", "es", "n", "rp", "lv", "aa", "pm", "rt", "ss", "pk", "ds", "qs", "qe",
-    "k1", "k2", "k3", "th", "fc", "ro",
+    "wo", "dt", "loc", "wt", "wc", "c", "ok", "b", "m", "x", "a", "e", "es", "n", "rp", "lv", "aa", "pm", "rt", "ss",
+    "pk", "ds", "qs", "qe", "k1", "k2", "k3", "th", "fc", "ro",
 ];
 
 /// The fast-clock keys added in v0.4 (old firmware ignores them).
@@ -474,14 +487,19 @@ impl Payload {
         serde_json::to_string(self).expect("payload serializes")
     }
 
-    /// JSON for one write of at most `limit` bytes: drop the reset dates
-    /// past the [`RX_DEVICE_MAX`] the device shows, the latest first, then
-    /// shorten the alert message, then drop it, until it fits (Python
-    /// daemon's `encode_payload`). The device counts the dates it wasn't
-    /// sent in its "+N more" from `rc`, so its Resets card looks the same.
+    /// JSON for one write of at most `limit` bytes: drop the info line, then
+    /// the reset dates past the [`RX_DEVICE_MAX`] the device shows, the
+    /// latest first, then shorten the alert message, then drop it, until it
+    /// fits (Python daemon's `encode_payload`). The device counts the dates
+    /// it wasn't sent in its "+N more" from `rc`, so its Resets card looks
+    /// the same.
     pub fn encode(&self, limit: usize) -> Vec<u8> {
         let mut p = self.clone();
         let mut data = p.to_json().into_bytes();
+        if data.len() > limit {
+            (p.dt, p.loc, p.wt, p.wc) = (None, None, None, None);
+            data = p.to_json().into_bytes();
+        }
         while data.len() > limit {
             match p.rx.as_mut() {
                 Some(rx) if rx.len() > RX_DEVICE_MAX => rx.truncate(rx.len() - 1),
@@ -954,6 +972,62 @@ mod tests {
         }
     }
 
+    /// The info line is cosmetic: when it doesn't fit beside the rest, it
+    /// goes first, before the alert's message is shortened.
+    #[test]
+    fn info_yields_before_the_alert() {
+        let widest = Payload {
+            s: Some(100),
+            sr: Some(300),
+            w: Some(100),
+            wr: Some(10_080),
+            st: Some("overage".into()),
+            acct: Some("week".into()),
+            pv: Some("codex".into()),
+            rc: Some(999),
+            rx: Some(vec!["Sep 30".into(); ResetCredits::MAX_EXPIRIES]),
+            t: Some(9_999_999_999),
+            tf: Some(24),
+            c: Some(1),
+            ok: true,
+            b: Some(1),
+            m: Some("Permission needed!".into()),
+            a: Some(3),
+            e: Some("p".into()),
+            es: Some(u32::MAX),
+            n: Some(99),
+            rp: Some(1),
+            lv: Some(5),
+            aa: Some(120),
+            pm: Some(1),
+            ss: Some(30),
+            pk: Some(1),
+            ds: Some(1),
+            qs: Some(1440),
+            qe: Some(1440),
+            k1: Some(0x1_1F73),
+            k2: Some(0x1_1F73),
+            k3: Some(0x1_1F73),
+            th: Some(Palette::default()),
+            ..Default::default()
+        };
+        let with_info = Payload {
+            dt: Some("Wed 30 Sep".into()),
+            loc: Some("A".repeat(23)),
+            wt: Some(-99),
+            wc: Some("Showers".into()),
+            ..widest.clone()
+        };
+        assert!(widest.to_json().len() < 500);
+        assert!(with_info.to_json().len() > 500, "the case is only worth testing if it overflows");
+        let sent = String::from_utf8(with_info.encode(500)).unwrap();
+        assert!(sent.len() <= 500, "{} bytes", sent.len());
+        assert!(sent.contains("Permission needed!") && !sent.contains("\"dt\""), "{sent}");
+
+        let short = Payload { sr: Some(5), rx: None, pv: None, rc: None, ..with_info };
+        assert!(String::from_utf8(short.encode(500)).unwrap().contains("\"loc\""), "kept when it fits");
+    }
+
     #[test]
     fn full_payload_key_order() {
         let pl = Payload {
@@ -977,6 +1051,10 @@ mod tests {
             lt: Some(6),
             so: Some(60),
             wo: Some(-60),
+            dt: Some("Wed 9 Dec".into()),
+            loc: Some("Hanoi".into()),
+            wt: Some(24),
+            wc: Some("Cloudy".into()),
             c: Some(1),
             ok: true,
             b: Some(1),

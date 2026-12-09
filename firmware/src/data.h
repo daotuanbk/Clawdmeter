@@ -6,6 +6,8 @@
 // Plain data, no Arduino types, so payload parsing and the signal logic can be
 // unit-tested on the host (test/test_signals).
 
+#define INFO_TEMP_NONE INT16_MIN
+
 struct UsageData {
     float session_pct;       // utilization 0-100 (5h window Pro/Max; spending % Enterprise)
     int session_reset_mins;  // minutes until reset
@@ -47,6 +49,10 @@ struct UsageData {
                              //   reset, e.g. -60; 0 = none or not sent
     int16_t weekly_shift;    // `wo` the same before the weekly reset
     int  clock_fmt;          // 12 or 24 (hour format from the app); defaults to 24
+    char    info_date[12];   // `dt` local date, "Wed 9 Dec"; empty = absent
+    char    info_place[24];  // `loc` place name, ASCII; empty = absent
+    char    info_cond[12];   // `wc` weather word, "Cloudy"; empty = absent
+    int16_t info_temp;       // `wt` degrees C; INFO_TEMP_NONE = absent
     // ---- Fast clock (Claude Code hooks via the app). All optional: an older
     // app sends none of them and the fields read as "absent" below, which
     // the signal logic treats exactly like "no hooks installed".
